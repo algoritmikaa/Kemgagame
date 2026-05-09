@@ -1,0 +1,973 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Лимоны ССР · Красный Лабиринт</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        body {
+            background: #0a0000;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            overflow: hidden;
+            font-family: 'Courier New', monospace;
+            user-select: none;
+            cursor: none;
+        }
+        canvas {
+            display: block;
+            border: 2px solid #330000;
+            box-shadow: 0 0 60px rgba(255, 0, 0, 0.5);
+        }
+        #ui {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: #fff;
+            pointer-events: none;
+            text-shadow: 3px 3px 6px #000;
+            z-index: 10;
+        }
+        #health,
+        #ammo,
+        #level,
+        #bossHP {
+            margin-bottom: 5px;
+        }
+        #health {
+            font-size: 24px;
+        }
+        #ammo {
+            font-size: 20px;
+            color: #ffaa00;
+        }
+        #level {
+            font-size: 18px;
+        }
+        #bossHP {
+            font-size: 20px;
+            color: #ff4444;
+            display: none;
+        }
+        #weapon-indicator {
+            position: absolute;
+            bottom: 30px;
+            right: 30px;
+            color: #fff;
+            font-size: 18px;
+            text-shadow: 2px 2px 4px #000;
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="game"></canvas>
+    <div id="ui">
+        <div id="health">❤️ 100</div>
+        <div id="ammo">🔫 30 / 90 (MP-40)</div>
+        <div id="level">Локация 1: Бункер</div>
+        <div id="bossHP">🍋 Командир: 1000</div>
+    </div>
+    <div id="weapon-indicator">MP-40 | Колесико мыши</div>
+    <script>
+        // ========== НАСТРОЙКИ ==========
+        const WIDTH = 800,
+            HEIGHT = 600;
+        const FOV = Math.PI / 3;
+        const PLAYER_SPEED = 280;
+        const MOUSE_SENS = 0.002;
+        const WALL_SIZE = 64;
+        const MAP_WIDTH = 24,
+            MAP_HEIGHT = 18;
+        const BULLET_RANGE = 1000;
+
+        // Типы оружия
+        const WEAPONS = {
+            mp40: {
+                name: 'MP-40',
+                damage: 22,
+                cooldown: 0.12,
+                magSize: 30,
+                reserveAmmo: 90,
+                automatic: true,
+                bulletSpeed: 1200,
+                spread: 0.02,
+                kick: 0.8
+            },
+            revolver: {
+                name: 'Револьвер',
+                damage: 55,
+                cooldown: 0.45,
+                magSize: 6,
+                reserveAmmo: 24,
+                automatic: false,
+                bulletSpeed: 1500,
+                spread: 0.005,
+                kick: 1.5
+            }
+        };
+
+        const canvas = document.getElementById('game');
+        canvas.width = WIDTH;
+        canvas.height = HEIGHT;
+        const ctx = canvas.getContext('2d');
+
+        // ========== АУДИО ==========
+        let audioCtx = null;
+
+        function initAudio() {
+            if (!audioCtx) audioCtx = new(window.AudioContext || window.webkitAudioContext)();
+        }
+
+        function playSound(freq, dur, type = 'square', vol = 0.08) {
+            if (!audioCtx) return;
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.type = type;
+            osc.frequency.value = freq;
+            gain.gain.value = vol;
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+            osc.start();
+            osc.stop(audioCtx.currentTime + dur);
+        }
+        const sfx = {
+            shootMP: () => { playSound(800, 0.08, 'square', 0.1);
+                playSound(150, 0.1, 'sawtooth', 0.08); },
+            shootRevolver: () => { playSound(1000, 0.12, 'square', 0.15);
+                playSound(250, 0.18, 'sawtooth', 0.12); },
+            reload: () => { playSound(400, 0.15, 'triangle', 0.1);
+                playSound(600, 0.2, 'triangle', 0.08); },
+            empty: () => { playSound(100, 0.1, 'square', 0.05); },
+            hit: () => playSound(180, 0.1, 'sawtooth', 0.15),
+            bossHit: () => playSound(70, 0.25, 'sawtooth', 0.2),
+        };
+
+        // ========== КАРТЫ ЛОКАЦИЙ ==========
+        const locations = [
+            { name: 'Бункер', skyTop: '#2a0000', skyBottom: '#4a0000', floor: '#3a3a3a', floorDark: '#1a1a1a' },
+            { name: 'Туннели', skyTop: '#1a0000', skyBottom: '#330000', floor: '#2a2a2a', floorDark: '#111111' },
+            { name: 'Склад', skyTop: '#330000', skyBottom: '#550000', floor: '#444', floorDark: '#222' },
+            { name: 'Казармы', skyTop: '#250000', skyBottom: '#400000', floor: '#3a3a3a', floorDark: '#1a1a1a' },
+            { name: 'Штаб "Лимон"', skyTop: '#400000', skyBottom: '#660000', floor: '#4a4a4a', floorDark: '#2a2a2a' },
+        ];
+
+        let currentLocation = 0;
+        let gameMap = [];
+
+        function generateMap(locIndex) {
+            const map = new Array(MAP_HEIGHT).fill().map(() => new Array(MAP_WIDTH).fill(1));
+            const carve = (x, y, w, h) => {
+                for (let i = y; i < y + h && i < MAP_HEIGHT; i++)
+                    for (let j = x; j < x + w && j < MAP_WIDTH; j++) map[i][j] = 0;
+            };
+            carve(1, 1, 4, 4);
+            carve(5, 2, 8, 2);
+            carve(12, 1, 1, 6);
+            carve(13, 3, 6, 1);
+            carve(18, 2, 3, 4);
+            carve(2, 6, 10, 1);
+            carve(2, 7, 1, 6);
+            carve(4, 9, 6, 1);
+            carve(9, 10, 1, 4);
+            carve(11, 11, 5, 1);
+            carve(15, 8, 1, 5);
+            carve(16, 10, 5, 1);
+            carve(20, 7, 2, 6);
+            carve(3, 12, 6, 1);
+            carve(3, 13, 1, 4);
+            carve(5, 14, 8, 1);
+            carve(14, 12, 3, 1);
+            carve(14, 13, 1, 3);
+            if (locIndex >= 2) { carve(8, 4, 4, 3);
+                carve(7, 12, 5, 2); }
+            if (locIndex >= 4) { carve(16, 14, 5, 3);
+                carve(1, 15, 12, 1); }
+            for (let i = 0; i < MAP_HEIGHT; i++)
+                for (let j = 0; j < MAP_WIDTH; j++)
+                    if (map[i][j] === 1) map[i][j] = 1 + Math.floor(Math.random() * 3);
+            return map;
+        }
+
+        // ========== ИГРОК ==========
+        let player = {
+            x: 2 * WALL_SIZE + 32,
+            y: 2 * WALL_SIZE + 32,
+            angle: Math.PI / 4,
+            health: 100,
+            currentWeapon: 'mp40',
+            weapons: {
+                mp40: { ammo: 30, reserve: 90, reloading: false, reloadTimer: 0 },
+                revolver: { ammo: 6, reserve: 24, reloading: false, reloadTimer: 0 }
+            },
+            lastShootTime: 0,
+            bobPhase: 0,
+            bobAmount: 0,
+            weaponKick: 0,
+            mouseDown: false
+        };
+
+        function getWeaponConfig() { return WEAPONS[player.currentWeapon]; }
+        function getWeaponState() { return player.weapons[player.currentWeapon]; }
+
+        // ========== ВРАГИ ==========
+        class Enemy {
+            constructor(x, y, type = 'soldier') {
+                this.x = x;
+                this.y = y;
+                this.type = type;
+                this.health = type === 'commander' ? 1000 : type === 'elite' ? 150 : 100;
+                this.maxHealth = this.health;
+                this.alive = true;
+                this.radius = type === 'commander' ? 70 : 28;
+                this.speed = type === 'commander' ? 50 : type === 'elite' ? 110 : 130;
+                this.lastAttack = 0;
+                this.attackCooldown = type === 'commander' ? 2.0 : 1.8;
+                this.damage = type === 'commander' ? 20 : 8;
+                this.state = 'walk';
+                this.stateTimer = Math.random() * 2;
+                this.animFrame = 0;
+                this.animSpeed = 4 + Math.random() * 3;
+                this.lastShot = 0;
+                this.shootCooldown = 1.5 + Math.random() * 2;
+            }
+            update(dt, player, map) {
+                if (!this.alive) return;
+                const dx = player.x - this.x,
+                    dy = player.y - this.y;
+                const dist = Math.sqrt(dx * dx + dy * dy);
+                this.stateTimer -= dt;
+                this.animFrame += dt * this.animSpeed;
+                if (this.stateTimer <= 0) {
+                    this.stateTimer = 1 + Math.random() * 3;
+                    if (dist < 250 && Math.random() < 0.5) this.state = 'crouch';
+                    else if (dist < 400 && Math.random() < 0.6) this.state = 'shoot';
+                    else if (this.canHide(map) && Math.random() < 0.4) this.state = 'hide';
+                    else this.state = 'walk';
+                }
+                if (dist < 25 && this.state !== 'hide') {
+                    const now = performance.now() / 1000;
+                    if (now - this.lastAttack > this.attackCooldown) {
+                        player.health -= this.damage;
+                        this.lastAttack = now;
+                    }
+                }
+                const moveSpeed = (this.state === 'shoot') ? this.speed * 0.6 : this.speed;
+                if (this.state === 'walk' || this.state === 'shoot') {
+                    const mx = (dx / dist) * moveSpeed * dt;
+                    const my = (dy / dist) * moveSpeed * dt;
+                    let nx = this.x + mx,
+                        ny = this.y + my;
+                    if (!isWallCollision(nx, this.y, this.radius, map)) this.x = nx;
+                    if (!isWallCollision(this.x, ny, this.radius, map)) this.y = ny;
+                }
+                if (this.state === 'hide') {
+                    const cover = this.findCover(map);
+                    if (cover) {
+                        this.x += (cover.x - this.x) * 2 * dt;
+                        this.y += (cover.y - this.y) * 2 * dt;
+                    }
+                }
+                if (this.state === 'shoot' && dist < 500) {
+                    const now = performance.now() / 1000;
+                    if (now - this.lastShot > this.shootCooldown) {
+                        this.lastShot = now;
+                        player.health -= this.damage * 0.7;
+                    }
+                }
+            }
+            canHide(map) {
+                for (let a = 0; a < Math.PI * 2; a += Math.PI / 4)
+                    if (isWallCollision(this.x + Math.cos(a) * 35, this.y + Math.sin(a) * 35, 8, map)) return true;
+                return false;
+            }
+            findCover(map) {
+                let best = null,
+                    bestDist = 999;
+                for (let a = 0; a < Math.PI * 2; a += Math.PI / 4) {
+                    const cx = this.x + Math.cos(a) * 35,
+                        cy = this.y + Math.sin(a) * 35;
+                    if (isWallCollision(cx, cy, 8, map)) {
+                        const d = Math.hypot(cx - this.x, cy - this.y);
+                        if (d < bestDist) { bestDist = d;
+                            best = { x: cx, y: cy }; }
+                    }
+                }
+                return best;
+            }
+            takeDamage(dmg) { this.health -= dmg; if (this.health <= 0) this.alive = false; }
+        }
+
+        function isWallCollision(cx, cy, radius, map) {
+            const minX = Math.floor((cx - radius) / WALL_SIZE),
+                maxX = Math.floor((cx + radius) / WALL_SIZE);
+            const minY = Math.floor((cy - radius) / WALL_SIZE),
+                maxY = Math.floor((cy + radius) / WALL_SIZE);
+            for (let y = minY; y <= maxY; y++)
+                for (let x = minX; x <= maxX; x++) {
+                    if (x < 0 || x >= MAP_WIDTH || y < 0 || y >= MAP_HEIGHT) return true;
+                    if (map[y][x] > 0) {
+                        const wl = x * WALL_SIZE,
+                            wt = y * WALL_SIZE;
+                        const cx2 = Math.max(wl, Math.min(cx, wl + WALL_SIZE));
+                        const cy2 = Math.max(wt, Math.min(cy, wt + WALL_SIZE));
+                        if ((cx - cx2) ** 2 + (cy - cy2) ** 2 < radius ** 2) return true;
+                    }
+                }
+            return false;
+        }
+
+        let enemies = [],
+            boss = null;
+        let gameState = 'menu';
+        let messageText = '',
+            messageTimer = 0;
+        let completedLevel = false;
+
+        function spawnEnemies() {
+            enemies = [];
+            boss = null;
+            const count = 3 + currentLocation + 2;
+            for (let i = 0; i < count; i++) {
+                for (let att = 0; att < 60; att++) {
+                    const ex = 50 + Math.random() * (MAP_WIDTH * WALL_SIZE - 100);
+                    const ey = 50 + Math.random() * (MAP_HEIGHT * WALL_SIZE - 100);
+                    if (!isWallCollision(ex, ey, 28, gameMap) && Math.hypot(ex - player.x, ey - player.y) > 180) {
+                        const type = Math.random() < 0.3 ? 'elite' : 'soldier';
+                        enemies.push(new Enemy(ex, ey, type));
+                        break;
+                    }
+                }
+            }
+            if (currentLocation >= 4) {
+                boss = new Enemy(15 * WALL_SIZE, 10 * WALL_SIZE, 'commander');
+            }
+        }
+
+        // ========== РЕНДЕРИНГ ==========
+        function castRay(angle) {
+            const cos = Math.cos(angle),
+                sin = Math.sin(angle);
+            let dist = 0,
+                hitWall = false,
+                wallType = 1,
+                side = 0;
+            let mapX = Math.floor(player.x / WALL_SIZE),
+                mapY = Math.floor(player.y / WALL_SIZE);
+            const deltaX = Math.abs(1 / cos) * WALL_SIZE,
+                deltaY = Math.abs(1 / sin) * WALL_SIZE;
+            let stepX, stepY, sideX, sideY;
+            if (cos < 0) { stepX = -1;
+                sideX = (player.x / WALL_SIZE - mapX) * deltaX; } else { stepX = 1;
+                sideX = (mapX + 1 - player.x / WALL_SIZE) * deltaX; }
+            if (sin < 0) { stepY = -1;
+                sideY = (player.y / WALL_SIZE - mapY) * deltaY; } else { stepY = 1;
+                sideY = (mapY + 1 - player.y / WALL_SIZE) * deltaY; }
+            for (let i = 0; i < 120; i++) {
+                if (sideX < sideY) { sideX += deltaX;
+                    mapX += stepX;
+                    side = 0; } else { sideY += deltaY;
+                    mapY += stepY;
+                    side = 1; }
+                if (mapX < 0 || mapX >= MAP_WIDTH || mapY < 0 || mapY >= MAP_HEIGHT) break;
+                if (gameMap[mapY][mapX] > 0) {
+                    hitWall = true;
+                    wallType = gameMap[mapY][mapX];
+                    dist = side === 0 ? (mapX - player.x / WALL_SIZE + (1 - stepX) / 2) / cos : (mapY - player.y /
+                        WALL_SIZE + (1 - stepY) / 2) / sin;
+                    break;
+                }
+            }
+            if (!hitWall) dist = 9999;
+            return { distance: dist * WALL_SIZE, hitWall, wallType, side };
+        }
+
+        function drawMenu() {
+            ctx.clearRect(0, 0, WIDTH, HEIGHT);
+            const grad = ctx.createLinearGradient(0, 0, 0, HEIGHT);
+            grad.addColorStop(0, '#200000');
+            grad.addColorStop(1, '#0a0000');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, WIDTH, HEIGHT);
+            ctx.fillStyle = '#fff';
+            ctx.font = 'bold 48px Courier New';
+            ctx.textAlign = 'center';
+            ctx.fillText('ЛИМОНЫ ССР', WIDTH / 2, 150);
+            ctx.font = '24px Courier New';
+            ctx.fillText('Красный Лабиринт', WIDTH / 2, 200);
+            drawButton(WIDTH / 2, 320, 220, 60, 'ИГРАТЬ', '#880000');
+            drawButton(WIDTH / 2, 400, 220, 60, 'КАК ИГРАТЬ', '#444');
+            if (currentLocation > 0 || player.health < 100 || Object.values(player.weapons).some(w => w.ammo < WEAPONS[
+                    Object.keys(player.weapons).find(k => player.weapons[k] === w)].magSize)) {
+                drawButton(WIDTH / 2, 480, 220, 60, 'ПРОДОЛЖИТЬ', '#004400');
+            }
+        }
+
+        function drawButton(cx, cy, w, h, text, color) {
+            ctx.fillStyle = color;
+            ctx.fillRect(cx - w / 2, cy - h / 2, w, h);
+            ctx.strokeStyle = '#fff';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(cx - w / 2, cy - h / 2, w, h);
+            ctx.fillStyle = '#fff';
+            ctx.font = 'bold 22px Courier New';
+            ctx.textAlign = 'center';
+            ctx.fillText(text, cx, cy + 8);
+        }
+
+        function drawHowTo() {
+            ctx.clearRect(0, 0, WIDTH, HEIGHT);
+            ctx.fillStyle = '#111';
+            ctx.fillRect(0, 0, WIDTH, HEIGHT);
+            ctx.fillStyle = '#fff';
+            ctx.font = 'bold 30px Courier New';
+            ctx.textAlign = 'center';
+            ctx.fillText('КАК ИГРАТЬ', WIDTH / 2, 100);
+            ctx.font = '18px Courier New';
+            const lines = [
+                'WASD / Стрелки - движение',
+                'Мышь - поворот',
+                'ЛКМ - стрельба (удерживать для MP-40)',
+                'R - перезарядка',
+                'Колесико мыши - смена оружия (MP-40 / Револьвер)',
+                'Убивайте лимонов и командира',
+                'Не дайте себе погибнуть!',
+                '',
+                'Нажмите ESC или кликните "Назад"'
+            ];
+            lines.forEach((line, i) => ctx.fillText(line, WIDTH / 2, 180 + i * 30));
+            drawButton(WIDTH / 2, 500, 200, 50, 'НАЗАД', '#444');
+        }
+
+        function renderGame() {
+            ctx.clearRect(0, 0, WIDTH, HEIGHT);
+            const loc = locations[currentLocation];
+            const skyGrad = ctx.createLinearGradient(0, 0, 0, HEIGHT / 2);
+            skyGrad.addColorStop(0, loc.skyTop);
+            skyGrad.addColorStop(1, loc.skyBottom);
+            ctx.fillStyle = skyGrad;
+            ctx.fillRect(0, 0, WIDTH, HEIGHT / 2);
+            ctx.fillStyle = 'rgba(80,0,0,0.25)';
+            for (let i = 0; i < 6; i++) {
+                const cx = (performance.now() / 8000 + i * 150) % WIDTH;
+                ctx.beginPath();
+                ctx.ellipse(cx, 40 + i * 35, 70 + i * 8, 18, 0, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            const floorGrad = ctx.createLinearGradient(0, HEIGHT / 2, 0, HEIGHT);
+            floorGrad.addColorStop(0, loc.floor);
+            floorGrad.addColorStop(1, loc.floorDark);
+            ctx.fillStyle = floorGrad;
+            ctx.fillRect(0, HEIGHT / 2, WIDTH, HEIGHT / 2);
+
+            const sprites = [...enemies.filter(e => e.alive), boss].filter(Boolean);
+            sprites.sort((a, b) => Math.hypot(b.x - player.x, b.y - player.y) - Math.hypot(a.x - player.x, a.y - player.y));
+            const zBuffer = new Array(WIDTH).fill(99999);
+            const bobOffset = Math.sin(player.bobPhase) * player.bobAmount;
+
+            for (let x = 0; x < WIDTH; x++) {
+                const rayAngle = player.angle - FOV / 2 + (x / WIDTH) * FOV;
+                const ray = castRay(rayAngle);
+                const dist = ray.distance * Math.cos(rayAngle - player.angle);
+                zBuffer[x] = dist;
+                if (ray.hitWall) {
+                    const h = Math.min(HEIGHT, (WALL_SIZE / dist) * HEIGHT * 0.7);
+                    const y0 = Math.max(0, (HEIGHT - h) / 2 + bobOffset);
+                    const y1 = Math.min(HEIGHT, (HEIGHT + h) / 2 + bobOffset);
+                    let bc = '#6b4a3a';
+                    if (ray.wallType === 2) bc = '#5a3d2e';
+                    else if (ray.wallType === 3) bc = '#4a3025';
+                    const shade = Math.max(0.35, 1 - dist / 700);
+                    const r = parseInt(bc.slice(1, 3), 16) * shade;
+                    const g = parseInt(bc.slice(3, 5), 16) * shade;
+                    const b = parseInt(bc.slice(5, 7), 16) * shade;
+                    ctx.fillStyle = `rgb(${r},${g},${b})`;
+                    ctx.fillRect(x, y0, 1, y1 - y0);
+                }
+            }
+
+            for (const sprite of sprites) {
+                const dx = sprite.x - player.x,
+                    dy = sprite.y - player.y;
+                const dist = Math.sqrt(dx * dx + dy * dy);
+                let sa = Math.atan2(dy, dx) - player.angle;
+                while (sa > Math.PI) sa -= 2 * Math.PI;
+                while (sa < -Math.PI) sa += 2 * Math.PI;
+                if (Math.abs(sa) > FOV / 2 + 0.15) continue;
+                const sx = WIDTH / 2 + Math.tan(sa) * (WIDTH / 2) / Math.tan(FOV / 2);
+                const scale = sprite.type === 'commander' ? 2.2 : 1;
+                const sh = (sprite.radius * HEIGHT) / dist * 2 * scale;
+                const y0 = Math.max(0, HEIGHT / 2 - sh / 2 + bobOffset);
+                const y1 = Math.min(HEIGHT, HEIGHT / 2 + sh / 2 + bobOffset);
+                const x0 = Math.max(0, sx - sh / 2);
+                const x1 = Math.min(WIDTH, sx + sh / 2);
+                const crouchMul = sprite.state === 'crouch' ? 0.7 : 1;
+                const lean = sprite.state === 'shoot' ? Math.sin(sprite.animFrame * 3) * 0.04 : 0;
+                const alpha = sprite.state === 'hide' ? 0.4 : 1;
+                const walkBob = (sprite.state === 'walk') ? Math.sin(sprite.animFrame * 2) * 2 : 0;
+
+                for (let px = Math.floor(x0); px < x1; px++) {
+                    if (px < 0 || px >= WIDTH) continue;
+                    if (dist < zBuffer[px]) {
+                        const relY = (px - sx) / (x1 - x0);
+                        let color = '#5a4a3a';
+                        if (Math.abs(relY) < 0.2) color = '#6b8e23';
+                        else if (Math.abs(relY) < 0.12) color = '#556b2f';
+                        else if (Math.abs(relY) < 0.35) color = '#5a7a3a';
+                        else if (Math.abs(relY) < 0.45) color = '#3a2a1a';
+                        const headCenter = -0.38;
+                        const headDist = Math.abs(relY - headCenter);
+                        if (headDist < 0.1) {
+                            color = '#ffdd00';
+                            if (headDist < 0.03) color = '#ffaa00';
+                        }
+                        if (sprite.type === 'commander') {
+                            color = '#8b0000';
+                            if (headDist < 0.1) color = '#cc8800';
+                        }
+                        ctx.fillStyle = color;
+                        ctx.globalAlpha = alpha;
+                        const h2 = (y1 - y0) * crouchMul * (1 + lean);
+                        ctx.fillRect(px, y0 + (y1 - y0 - h2) / 2 + walkBob, 1, h2);
+                        ctx.globalAlpha = 1;
+                    }
+                }
+            }
+
+            drawWeapon();
+            ctx.strokeStyle = '#ff4444';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.moveTo(WIDTH / 2 - 18, HEIGHT / 2);
+            ctx.lineTo(WIDTH / 2 + 18, HEIGHT / 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(WIDTH / 2, HEIGHT / 2 - 18);
+            ctx.lineTo(WIDTH / 2, HEIGHT / 2 + 18);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(WIDTH / 2, HEIGHT / 2, 16, 0, Math.PI * 2);
+            ctx.stroke();
+
+            if (messageTimer > 0) {
+                ctx.fillStyle = '#fff';
+                ctx.font = 'bold 28px Courier New';
+                ctx.textAlign = 'center';
+                ctx.fillText(messageText, WIDTH / 2, 100);
+            }
+            if (player.health < 35) {
+                ctx.fillStyle = `rgba(255,0,0,${0.25-player.health/140})`;
+                ctx.fillRect(0, 0, WIDTH, HEIGHT);
+            }
+        }
+
+        function drawWeapon() {
+            const config = getWeaponConfig();
+            const state = getWeaponState();
+            const kickY = player.weaponKick * 8;
+            const reloadProgress = state.reloading ? (state.reloadTimer / 2.0) : 0;
+            ctx.save();
+            ctx.translate(WIDTH / 2 + 40, HEIGHT - 80);
+            // Руки в черных перчатках (как в DOOM)
+            ctx.fillStyle = '#1a1a1a';
+            ctx.fillRect(-50, -10 + kickY, 100, 40);
+            ctx.fillStyle = '#111';
+            ctx.fillRect(-40, -30 + kickY, 20, 25);
+            ctx.fillRect(20, -30 + kickY, 20, 25);
+            ctx.fillStyle = '#000';
+            ctx.fillRect(-45, -25 + kickY, 30, 15);
+            ctx.fillRect(15, -25 + kickY, 30, 15);
+            // Перчатки
+            ctx.fillStyle = '#333';
+            ctx.fillRect(-45, -35 + kickY, 25, 12);
+            ctx.fillRect(20, -35 + kickY, 25, 12);
+            ctx.fillStyle = '#222';
+            ctx.fillRect(-40, -35 + kickY, 15, 5);
+            ctx.fillRect(25, -35 + kickY, 15, 5);
+
+            if (player.currentWeapon === 'mp40') {
+                // MP-40
+                ctx.fillStyle = '#2a2a2a';
+                ctx.fillRect(-60, -15 + kickY, 90, 12);
+                ctx.fillStyle = '#1a1a1a';
+                ctx.fillRect(-65, -17 + kickY, 5, 16);
+                ctx.fillRect(30, -17 + kickY, 10, 16);
+                ctx.fillStyle = '#444';
+                ctx.fillRect(-55, -10 + kickY, 80, 2);
+                ctx.fillStyle = '#000';
+                ctx.fillRect(-55, -22 + kickY, 25, 8);
+                // магазин
+                const magY = state.reloading ? kickY + reloadProgress * 20 : kickY;
+                ctx.fillStyle = '#222';
+                ctx.fillRect(-20, 0 + magY, 10, 20);
+                // патроны видимые
+                ctx.fillStyle = '#ffaa00';
+                for (let i = 0; i < Math.min(state.ammo, 5); i++) {
+                    ctx.fillRect(-18, 2 + i * 3 + magY, 6, 2);
+                }
+            } else {
+                // Револьвер
+                ctx.fillStyle = '#444';
+                ctx.fillRect(-20, -20 + kickY, 50, 15);
+                ctx.fillStyle = '#333';
+                ctx.fillRect(25, -18 + kickY, 8, 11);
+                ctx.fillStyle = '#222';
+                ctx.fillRect(-25, -18 + kickY, 6, 11);
+                ctx.fillStyle = '#000';
+                ctx.fillRect(-15, -25 + kickY, 18, 8);
+                // Барабан
+                ctx.fillStyle = '#555';
+                ctx.beginPath();
+                ctx.ellipse(5, -10 + kickY, 10, 12, 0, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.fillStyle = '#333';
+                for (let i = 0; i < 6; i++) {
+                    const angle = i * Math.PI / 3;
+                    const bx = 5 + Math.cos(angle) * 6;
+                    const by = -10 + Math.sin(angle) * 8 + kickY;
+                    ctx.beginPath();
+                    ctx.arc(bx, by, 2, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+                // Патроны в барабане (видно желтые точки)
+                ctx.fillStyle = '#ffaa00';
+                for (let i = 0; i < state.ammo; i++) {
+                    const angle = i * Math.PI / 3;
+                    const bx = 5 + Math.cos(angle) * 6;
+                    const by = -10 + Math.sin(angle) * 8 + kickY;
+                    ctx.beginPath();
+                    ctx.arc(bx, by, 1.5, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+            }
+            if (state.reloading) {
+                ctx.fillStyle = '#ffaa00';
+                ctx.font = 'bold 14px Arial';
+                ctx.fillText('ПЕРЕЗАРЯДКА', -30, -40 + kickY);
+            }
+            ctx.restore();
+        }
+
+        function updateGame(dt) {
+            if (gameState !== 'playing') return;
+            dt = Math.min(dt, 0.1);
+            // Перезарядка
+            for (const [key, state] of Object.entries(player.weapons)) {
+                if (state.reloading) {
+                    state.reloadTimer += dt;
+                    const config = WEAPONS[key];
+                    if (state.reloadTimer >= 2.0) {
+                        const needed = config.magSize - state.ammo;
+                        const transfer = Math.min(needed, state.reserve);
+                        state.ammo += transfer;
+                        state.reserve -= transfer;
+                        state.reloading = false;
+                        state.reloadTimer = 0;
+                    }
+                }
+            }
+            player.weaponKick = Math.max(0, player.weaponKick - dt * 7);
+            const moveSpeed = PLAYER_SPEED * dt;
+            let nx = player.x,
+                ny = player.y;
+            let moving = false;
+            if (keys['KeyW'] || keys['ArrowUp']) { nx += Math.cos(player.angle) * moveSpeed;
+                ny += Math.sin(player.angle) * moveSpeed;
+                moving = true; }
+            if (keys['KeyS'] || keys['ArrowDown']) { nx -= Math.cos(player.angle) * moveSpeed;
+                ny -= Math.sin(player.angle) * moveSpeed;
+                moving = true; }
+            if (keys['KeyA']) { nx += Math.cos(player.angle - Math.PI / 2) * moveSpeed;
+                ny += Math.sin(player.angle - Math.PI / 2) * moveSpeed;
+                moving = true; }
+            if (keys['KeyD']) { nx += Math.cos(player.angle + Math.PI / 2) * moveSpeed;
+                ny += Math.sin(player.angle + Math.PI / 2) * moveSpeed;
+                moving = true; }
+            if (!isWallCollision(nx, player.y, 18, gameMap)) player.x = nx;
+            if (!isWallCollision(player.x, ny, 18, gameMap)) player.y = ny;
+            if (moving) {
+                player.bobPhase += dt * 13;
+                player.bobAmount = Math.min(player.bobAmount + dt * 7, 4);
+            } else {
+                player.bobAmount = Math.max(player.bobAmount - dt * 5, 0);
+            }
+            for (let e of enemies) e.update(dt, player, gameMap);
+            if (boss) boss.update(dt, player, gameMap);
+
+            const allDead = enemies.every(e => !e.alive) && (!boss || !boss.alive);
+            if (allDead && !completedLevel) {
+                completedLevel = true;
+                if (currentLocation < locations.length - 1) {
+                    gameState = 'levelComplete';
+                } else {
+                    messageText = 'ВСЕ БАЗЫ ЛИМОНОВ УНИЧТОЖЕНЫ!';
+                    messageTimer = 4;
+                    gameState = 'victory';
+                }
+            }
+            if (player.health <= 0) {
+                gameState = 'gameover';
+                completedLevel = false;
+            }
+            // Автоматическая стрельба для MP-40 при зажатой ЛКМ
+            if (player.mouseDown && WEAPONS[player.currentWeapon].automatic) {
+                shoot();
+            }
+
+            document.getElementById('health').textContent = `❤️ ${Math.max(0,Math.round(player.health))}`;
+            const ws = getWeaponState();
+            const wc = getWeaponConfig();
+            document.getElementById('ammo').textContent = ws.reloading ? '🔫 Перезарядка' :
+                `🔫 ${ws.ammo} / ${ws.reserve} (${wc.name})`;
+            document.getElementById('level').textContent =
+                `Локация ${currentLocation+1}: ${locations[currentLocation].name}`;
+            document.getElementById('weapon-indicator').textContent =
+                `${wc.name} | Колесико: сменить оружие`;
+            if (boss && boss.alive) {
+                document.getElementById('bossHP').style.display = 'block';
+                document.getElementById('bossHP').textContent =
+                    `🍋 Командир: ${Math.max(0,Math.round(boss.health))}`;
+            } else document.getElementById('bossHP').style.display = 'none';
+        }
+
+        function shoot() {
+            const state = getWeaponState();
+            const config = getWeaponConfig();
+            if (state.reloading || gameState !== 'playing') return;
+            if (state.ammo <= 0) {
+                sfx.empty();
+                if (state.reserve > 0) {
+                    state.reloading = true;
+                    state.reloadTimer = 0;
+                    sfx.reload();
+                }
+                return;
+            }
+            const now = performance.now() / 1000;
+            if (now - player.lastShootTime < config.cooldown) return;
+            player.lastShootTime = now;
+            state.ammo--;
+            player.weaponKick = config.kick;
+            if (player.currentWeapon === 'mp40') sfx.shootMP();
+            else sfx.shootRevolver();
+
+            const spread = (Math.random() - 0.5) * config.spread;
+            const angle = player.angle + spread;
+            let hitEnemy = null,
+                minDist = BULLET_RANGE;
+            const targets = [...enemies.filter(e => e.alive), boss].filter(Boolean);
+            for (const t of targets) {
+                const dx = t.x - player.x,
+                    dy = t.y - player.y,
+                    d = Math.sqrt(dx * dx + dy * dy);
+                if (d > BULLET_RANGE) continue;
+                const aDiff = Math.atan2(dy, dx) - angle;
+                const pDist = Math.abs(Math.sin(aDiff) * d);
+                if (pDist < t.radius) {
+                    const wh = castRay(angle);
+                    if (wh.distance > d && d < minDist) { minDist = d;
+                        hitEnemy = t; }
+                }
+            }
+            if (hitEnemy) {
+                hitEnemy.takeDamage(config.damage);
+                if (hitEnemy.type === 'commander') sfx.bossHit();
+                else sfx.hit();
+            }
+            if (state.ammo <= 0 && state.reserve > 0) {
+                state.reloading = true;
+                state.reloadTimer = 0;
+                sfx.reload();
+            }
+        }
+
+        function reload() {
+            const state = getWeaponState();
+            const config = getWeaponConfig();
+            if (!state.reloading && state.ammo < config.magSize && state.reserve > 0 && gameState === 'playing') {
+                state.reloading = true;
+                state.reloadTimer = 0;
+                sfx.reload();
+            }
+        }
+
+        function switchWeapon(direction) {
+            const weapons = Object.keys(WEAPONS);
+            let idx = weapons.indexOf(player.currentWeapon);
+            idx = (idx + direction + weapons.length) % weapons.length;
+            player.currentWeapon = weapons[idx];
+            player.weaponKick = 0;
+            player.lastShootTime = 0;
+        }
+
+        // ========== УПРАВЛЕНИЕ ==========
+        const keys = {};
+        document.addEventListener('keydown', e => {
+            keys[e.code] = true;
+            if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
+            if (e.code === 'KeyR') reload();
+            if (e.code === 'Escape' && (gameState === 'howto' || gameState === 'levelComplete' || gameState ===
+                    'gameover')) {
+                gameState = 'menu';
+                document.exitPointerLock();
+                completedLevel = false;
+            }
+        });
+        document.addEventListener('keyup', e => { keys[e.code] = false; });
+        canvas.addEventListener('mousemove', e => {
+            if (gameState === 'playing' && document.pointerLockElement === canvas) {
+                player.angle += e.movementX * MOUSE_SENS;
+            }
+        });
+        canvas.addEventListener('mousedown', e => {
+            if (e.button === 0) {
+                initAudio();
+                const rect = canvas.getBoundingClientRect();
+                const mx = e.clientX - rect.left;
+                const my = e.clientY - rect.top;
+                handleClick(mx, my);
+                player.mouseDown = true;
+                if (gameState === 'playing' && !WEAPONS[player.currentWeapon].automatic) shoot();
+            }
+        });
+        canvas.addEventListener('mouseup', e => {
+            if (e.button === 0) player.mouseDown = false;
+        });
+        canvas.addEventListener('wheel', e => {
+            if (gameState === 'playing') {
+                e.preventDefault();
+                switchWeapon(e.deltaY > 0 ? 1 : -1);
+            }
+        }, { passive: false });
+        canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+        function handleClick(mx, my) {
+            if (gameState === 'menu') {
+                if (isButtonClicked(mx, my, WIDTH / 2, 320, 220, 60)) startNewGame();
+                if (isButtonClicked(mx, my, WIDTH / 2, 400, 220, 60)) gameState = 'howto';
+                if ((currentLocation > 0 || player.health < 100 || Object.values(player.weapons).some(w => w.ammo < WEAPONS[
+                        Object.keys(player.weapons).find(k => player.weapons[k] === w)].magSize)) &&
+                    isButtonClicked(mx, my, WIDTH / 2, 480, 220, 60)) {
+                    gameState = 'playing';
+                    canvas.requestPointerLock();
+                }
+            } else if (gameState === 'howto') {
+                if (isButtonClicked(mx, my, WIDTH / 2, 500, 200, 50)) gameState = 'menu';
+            } else if (gameState === 'levelComplete') {
+                if (isButtonClicked(mx, my, WIDTH / 2 - 100, 350, 180, 50)) {
+                    currentLocation++;
+                    gameMap = generateMap(currentLocation);
+                    player.health = Math.min(100, player.health + 30);
+                    for (const [k, w] of Object.entries(player.weapons)) {
+                        w.ammo = WEAPONS[k].magSize;
+                        w.reserve = WEAPONS[k].reserveAmmo || (WEAPONS[k].magSize * 3);
+                        w.reloading = false;
+                    }
+                    player.x = 2 * WALL_SIZE + 32;
+                    player.y = 2 * WALL_SIZE + 32;
+                    completedLevel = false;
+                    spawnEnemies();
+                    gameState = 'playing';
+                    canvas.requestPointerLock();
+                    messageText = '';
+                }
+                if (isButtonClicked(mx, my, WIDTH / 2 + 100, 350, 180, 50)) {
+                    gameState = 'menu';
+                    document.exitPointerLock();
+                    completedLevel = false;
+                }
+            } else if (gameState === 'gameover') {
+                if (isButtonClicked(mx, my, WIDTH / 2, 380, 220, 60)) startNewGame();
+                if (isButtonClicked(mx, my, WIDTH / 2, 460, 220, 60)) {
+                    gameState = 'menu';
+                    document.exitPointerLock();
+                }
+            } else if (gameState === 'victory') {
+                gameState = 'menu';
+                document.exitPointerLock();
+            }
+        }
+
+        function isButtonClicked(mx, my, cx, cy, w, h) {
+            return mx > cx - w / 2 && mx < cx + w / 2 && my > cy - h / 2 && my < cy + h / 2;
+        }
+
+        function startNewGame() {
+            currentLocation = 0;
+            gameMap = generateMap(0);
+            player.health = 100;
+            player.weapons = {
+                mp40: { ammo: 30, reserve: 90, reloading: false, reloadTimer: 0 },
+                revolver: { ammo: 6, reserve: 24, reloading: false, reloadTimer: 0 }
+            };
+            player.currentWeapon = 'mp40';
+            player.x = 2 * WALL_SIZE + 32;
+            player.y = 2 * WALL_SIZE + 32;
+            player.angle = Math.PI / 4;
+            player.lastShootTime = 0;
+            player.mouseDown = false;
+            completedLevel = false;
+            spawnEnemies();
+            gameState = 'playing';
+            canvas.requestPointerLock();
+        }
+
+        let lastTime = 0;
+
+        function gameLoop(time) {
+            const dt = (time - lastTime) / 1000;
+            lastTime = time;
+            if (gameState === 'menu') drawMenu();
+            else if (gameState === 'howto') drawHowTo();
+            else if (gameState === 'playing') {
+                updateGame(dt);
+                renderGame();
+            } else if (gameState === 'levelComplete') {
+                updateGame(dt);
+                renderGame();
+                ctx.fillStyle = 'rgba(0,0,0,0.7)';
+                ctx.fillRect(0, 0, WIDTH, HEIGHT);
+                ctx.fillStyle = '#fff';
+                ctx.font = 'bold 36px Courier New';
+                ctx.textAlign = 'center';
+                ctx.fillText('ЛОКАЦИЯ ЗАЧИЩЕНА!', WIDTH / 2, 200);
+                drawButton(WIDTH / 2 - 100, 350, 180, 50, 'ДАЛЕЕ', '#004400');
+                drawButton(WIDTH / 2 + 100, 350, 180, 50, 'В МЕНЮ', '#440000');
+            } else if (gameState === 'gameover') {
+                renderGame();
+                ctx.fillStyle = 'rgba(0,0,0,0.8)';
+                ctx.fillRect(0, 0, WIDTH, HEIGHT);
+                ctx.fillStyle = '#ff4444';
+                ctx.font = 'bold 48px Courier New';
+                ctx.textAlign = 'center';
+                ctx.fillText('ВЫ ПОГИБЛИ', WIDTH / 2, 250);
+                drawButton(WIDTH / 2, 380, 220, 60, 'ЗАНОВО', '#880000');
+                drawButton(WIDTH / 2, 460, 220, 60, 'В МЕНЮ', '#444');
+            } else if (gameState === 'victory') {
+                renderGame();
+                ctx.fillStyle = 'rgba(0,0,0,0.7)';
+                ctx.fillRect(0, 0, WIDTH, HEIGHT);
+                ctx.fillStyle = '#ffdd00';
+                ctx.font = 'bold 40px Courier New';
+                ctx.textAlign = 'center';
+                ctx.fillText('ПОБЕДА!', WIDTH / 2, 300);
+            }
+            if (messageTimer > 0) {
+                messageTimer -= dt;
+                if (messageTimer <= 0) messageText = '';
+            }
+            requestAnimationFrame(gameLoop);
+        }
+
+        gameMap = generateMap(0);
+        requestAnimationFrame(gameLoop);
+    </script>
+</body>
+</html>
